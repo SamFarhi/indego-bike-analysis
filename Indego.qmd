@@ -1,0 +1,664 @@
+---
+title: "Indego Bike Drift Analysis"
+author: "Sam Farhi"
+date: "`r Sys.Date()`"
+format: 
+  html:
+    self-contained: true
+    toc: true
+    toc_float: true
+    number_section: false
+    highlight: "tango"
+    theme: "cosmo"
+    code-fold: true
+editor: visual
+editor_options: 
+  chunk_output_type: console
+---
+
+## Introduction:
+
+Indego is a public bike-share program in Philadelphia that allows riders to rent a bicycle at one station (the origin) and drop it off at another (the destination). However, there are asymmetries in the riders' preferred origins and destinations, causing two complementary issues for Indego riders:
+
+1.  A lack of bicycles available at their desired origin.
+2.  A lack of empty spots available at their desired destination.
+
+This analysis investigates these asymmetries in order to inform these rebalancing efforts. Ideally, we will be able to anticipate bicycle drift (asymmetric migration over time) based on predictors such as temperature, day of the week, etc.
+
+Before beginning the analysis, I predict drift to increase with the factors I would typically associate with bicycle demand. I conjecture that bicycle demand will increase with weekdays rather than weekends, and with higher rather than lower temperatures. While I would expect rain to correlate with lower overall bicycle demand, I suspect it might lead to higher bicycle drift, since it might encourage people to walk one direction of their commute (say, when it's raining), and ride a bicycle on the way back (say, when the rain stops) or vice versa.
+
+## Summary:
+
+The analysis finds that specific stations contribute disproportionately to overall bicycle drift, with one particular station (18th and JFK) averaging about 10 additional bicycles at the end of each day.
+
+This analysis also finds that specific types of days correspond to higher bicycle drift across all stations. Warmer days and weekdays (as opposed to weekends) are associated with higher bicycle drift.
+
+The ideal audience for this report is an operations team responsible for rebalancing the stocks of these bikes. Understanding both the stations and the days that see the most bicycle drift can be valuable to predict which days might require more allocation of resources, and can be valuable in planning routes to redistribute the bicycles among the stations with surpluses and deficits.
+
+## Load Packages and Data
+
+```{r}
+#| output: false
+
+library(tidyverse)
+library(ggridges)
+
+tripsq1 <- read_csv("data/Indego_Trips_2016Q1.csv")
+tripsq2 <- read_csv("data/Indego_Trips_2016Q2.csv")
+tripsq3 <- read_csv("data/Indego_Trips_2016Q3.csv")
+tripsq4 <- read_csv("data/Indego_Trips_2016Q4.csv")
+
+stations <- read_csv("data/indego-stations-2026-07-15.csv")
+
+url <- paste0(
+ "https://www.ncei.noaa.gov/access/services/data/v1?",
+ "dataset=daily-summaries&stations=USW00013739",
+ "&startDate=2016-01-01&endDate=2016-12-31",
+ "&dataTypes=TMAX,TMIN,PRCP,SNOW,AWND",
+ "&units=standard&includeStationName=true&format=csv"
+)
+weather <- read_csv(url)
+write_csv(weather, "data/weather_2016.csv")
+```
+
+## Data Audit
+
+This analysis uses three publicly available datasets:
+
+1.  Indego Trip Data (2016). Quarterly trip records published by Indego and the City of Philadelphia, containing trip start and end times, station identifiers, trip durations, and other trip-level information.
+
+2.  Indego Station Table. The station reference table published by Indego, containing station IDs, station names, and station status information. The current station table is used to associate station IDs in the trip records with station names.
+
+3.  NOAA Daily Weather Data (2016). Daily weather observations from Philadelphia International Airport.
+
+The three datasets were checked for consistency and completeness before analysis. A small number of corrections are be made in the proceeding code blocks. A data type mismatch is corrected. All missing coordinates came from the placeholder “Virtual Station” (ID 3000), which represents staff adding or removing bikes. Since these are unlikely to correspond to true rider demand, these trips, along with 10 trips with no named start station, were dropped. Trips longer than about 4 hours were also removed as likely misdocked or lost bikes. None of the datasets have duplicate values that disrupt this analysis.
+
+We'll clean the data to our purposes as described above.
+
+```{r}
+#| output: false
+
+# Parse all geographic data numerically so the 4 quarters can be joined
+
+tripsq3 <- tripsq3 |> 
+  mutate(
+    start_lat = as.numeric(start_lat),
+    start_lon = as.numeric(start_lon),
+    end_lat = as.numeric(end_lat),
+    end_lon = as.numeric(end_lon)
+    )
+
+trips_raw <- bind_rows(tripsq1, tripsq2, tripsq3, tripsq4)
+
+
+# Filter out unrealistic trips and trips originating from fake stations
+trips_filtered <- trips_raw |> 
+  filter(start_station_id != 3000, end_station_id != 3000, duration < 14400)
+
+# Fix the datetimes and extact dates while cleaning
+trips_filtered <- trips_filtered |> 
+  mutate(start_time = mdy_hm(start_time), end_time = mdy_hm(end_time), trip_date = as.Date(start_time))
+```
+
+We'll also join the necessary station data to our original trips data to get a richer trips dataset, describing each trip along with the associated station.
+
+```{r}
+
+trips_full <- trips_filtered |>
+  left_join(
+    stations |> select(Station_ID, Station_Name),
+    by = c("start_station_id" = "Station_ID")
+  ) |>
+  rename(start_station_name = Station_Name) |> 
+  left_join(
+    stations |> select(Station_ID, Station_Name),
+    by = c("end_station_id" = "Station_ID")
+  ) |>
+  rename(end_station_name = Station_Name)
+```
+
+# Exploratory Analysis
+
+## Which Stations are Asymmetric?
+
+```{r}
+#| output: false
+
+# Find all the unique stations in trips_full
+all_stations <- trips_full |> 
+  distinct(end_station_id) |> 
+  rename(station_id = end_station_id)
+
+# Find all the unique days in trips_full
+all_days <- trips_full |> 
+  distinct(trip_date)
+
+# Combine into an expanded dataset 
+station_days <- expand_grid(all_stations, all_days)
+
+# Append arrival and departure information
+arrivals <- trips_full |> 
+  group_by(trip_date, end_station_id) |> 
+  summarize(arrivals = n()) |> 
+  rename(station_id = end_station_id)
+
+departures <- trips_full |> 
+  group_by(trip_date, start_station_id) |> 
+  summarize(departures = n()) |> 
+  rename(station_id = start_station_id)
+
+daily_change_raw <- station_days |> 
+  left_join(arrivals) |> 
+  left_join(departures) |> 
+  mutate(net_change = arrivals - departures)
+
+# Make all missing station-day combinations = 0 (no trips on those days)
+daily_change <- daily_change_raw |> 
+  mutate(
+    arrivals = replace_na(arrivals, 0),
+    departures = replace_na(departures, 0),
+    net_change = arrivals - departures
+  )
+```
+
+We can observe average daily bicycle change by station over the course of the year in the following table:
+
+```{r}
+
+# Correct station_id to be numeric
+
+# Find the stations with greatest absolute average change
+average_change_stations <- daily_change |> 
+  group_by(station_id) |> 
+  summarize(average_daily_change = mean(net_change)) |> 
+  arrange(desc(abs(average_daily_change)))
+
+average_change_stations |> slice(1:5)
+```
+
+Over time, the net change can't actually consistently lose or gain bikes, as the number of bikes would quickly deplete to 0 or reach capacity. Yet, we see an very strong daily change in many of the stations, with one gaining an average of 10.3 bikes per day, corresponding to a net gain of about 3760 bikes over the course of the 2016.
+
+My assumption is that there was already a rebalancing effort on the part of Indego which our data doesn't account for. This is ideal, as we are working with the raw rider demand. A clear preference becomes apparent for origin vs. destination stations.
+
+Let's visualize the stations with the top 5 most asymmetric demands:
+
+```{r}
+
+# Get top 5 most asymmetric stations
+top_5 <- average_change_stations |> 
+  slice(1:5)
+
+# Get daily data and station names from top 5 asymmetric stations
+asymmetric <- daily_change |> 
+  semi_join(top_5, by = 'station_id') |> 
+  left_join(stations |> select(Station_ID, Station_Name), by = c('station_id' = 'Station_ID'))
+
+# Visualize change over time
+ggplot() + geom_line(data = asymmetric, aes(x = trip_date, y = net_change))+ facet_wrap(~ Station_Name)+ geom_hline(yintercept = 0) + theme_minimal() + labs(title = 'Ridership Throughout 2016: Top 5 most Asymmetric Stations', x = 'Date', y = 'Daily change in bicycles')
+```
+
+Some stations had a consistently positive or consistently negative net daily change throughout 2016. The most extreme change in a single day was a net positive of almost 60 bikes at station 18th and JFK, a major downtown station.\
+\
+The following table contains the four most extreme values for this station:
+
+```{r}
+daily_change |> filter(station_id == 3021 & net_change > 50)
+```
+
+\
+Interestingly, three of these four extreme values correspond to dates in which alternative transportation was restricted:
+
+-   October 21, 2016: 30,000+ residents reclaimed miles of car-free streets as part of the inagural #PhillyFreeStreets events
+
+-   November 4th - 7th, 2016: Final 4 days of transit strike, shutting down city buses, trolleys, and major subway networks
+
+## Which Days are Asymmetric?
+
+In addition to understanding the stations that lead to the asymmetric bike distributions, we can also attempt to gain an understanding of when redistribution efforts are more needed. If we can anticipate the days that see the most asymmetry in net bicycle change, we can allocate more resources to redistributing on those days.
+
+Quantifying daily bicycle drift requires a measure of caution, as the wrong metric could be misleading. For instance, the mean change in bicycles will be approximately 0 on a given day, as the positives at one station will cancel out the negatives of another. However, if we consider the mean absolute change, we get a meaningful metric. I will call this metric 'bicycle drift' for descriptive simplicity.
+
+```{r}
+# Find daily mean absolute change (drift) averaged overall all stations
+daily_drift_raw <- daily_change |> 
+  group_by(trip_date) |> 
+  summarize(drift = (mean(abs(net_change))))
+
+# Visualize
+ggplot(daily_drift_raw, aes(trip_date, drift)) + geom_line() + theme_minimal() + labs(title = 'Daily Indego Bicycle Drift Throughout 2016', x = 'Date', y = 'Mean absolute change in bicycles')
+```
+
+It appears that bicycle drift is lowest from January to March, and remains generally higher throughout the rest of the year, with a distinct dip toward December. The winter months seemingly have less variance in bicycle drift, perhaps owing to less bicycle riding overall. I am electing not to unbias the data for the overall number of trips per day, as I believe the overall drift is a important metric for the purposes of bicycle redistribution.
+
+While some days have a higher drift than others, there is a considerable amount of variance within each day. This variance could be attributed to a plethora of factors, but we will see if we can anticipate it with the data we have available.
+
+Let's see if our suspected variables actually correspond to higher variance.
+
+```{r, message=FALSE}
+
+# Join to weather data
+daily_drift <- daily_drift_raw |> 
+  left_join(weather |> select(DATE, PRCP, TMAX, TMIN), by = c('trip_date' = 'DATE')) |> 
+  mutate(avg_temp = (TMAX + TMIN) / 2)
+
+# Visualize temperature vs. drift
+ggplot(daily_drift, aes(x = avg_temp, y = drift)) + geom_point() + geom_smooth() + theme_minimal() + labs(x = 'Daily Average Temperature', y = 'Daily Absolute Mean Bicycle Change (Drift)', title = 'Higher Temperatures Correlate with More Bicycle Drift')
+```
+
+Indeed the day's average temperature does seem to correspond to more bicycle drift, peaking at around 70-75 degrees Fahrenheit. This gives a clue that bicycle redistribution efforts might prefer to allocate more resources to these warmer days.
+
+Using this same data, we can visualize if rain is correlated with bicycle drift.
+
+```{r, message=FALSE}
+# Visualize temperature vs. drift
+ggplot(daily_drift, aes(x = PRCP, y = drift)) + geom_point() + geom_smooth() + theme_minimal() + labs(x = 'Precipitation', y = 'Daily Absolute Mean Bicycle Change (Drift)', title = 'Precipitation has a Weak Relationship to Bicycle Drift')
+```
+
+The data is limited, as most days in 2016 had no precipitation. But from the data available, rainfall seems to have a weak, negative relationship with bicycle drift. Perhaps the rain leads to less overall bicycle rides, overpowering any trace of the drifting effect I anticipated previously.
+
+Finally, we can see if more bicycle drift can be expected on weekdays or weekends. I am especially curious about this question, as either is plausible: weekday commutes and weekend leisure rides could both plausibly cause drift.
+
+```{r}
+
+# Append weekday column (True = weekday, False = Weekend)
+daily_drift <- daily_drift |> 
+  mutate(weekday = (wday(trip_date) %in% c(2,3,4,5,6)))
+```
+
+The weekday label works as intended. We're ready to visualize:
+
+```{r, message=FALSE}
+ggplot(daily_drift, aes(y = weekday, x = drift)) + geom_density_ridges() + theme_minimal() + labs(y = 'Weekend / Weekday', x = 'Daily Absolute Mean Bicycle Change (Drift)', title = 'Weekdays Correspond to Higher Bicycle Drift than Weekends') +  scale_y_discrete(labels = c("FALSE" = "Weekend", "TRUE" = "Weekday"))
+```
+
+Weekdays clearly see higher drift than weekends, with a denser peak at a value of about 4. The distribution of drift appears irregular (non-normal) for both weekends and weekdays, potentially corresponding to colder vs warmer days.
+
+We can combine the predictive power of both temperature and day of the week with a linear regression, allowing us to anticipate bicycle drift on the basis of these two variables.
+
+```{r, message=FALSE}
+model <- lm(drift~avg_temp + weekday, data = daily_drift)
+summary(model)
+```
+
+It appears that both variables have significant predictive value, both with p-values below 0.001. Each degree Fahrenheit of additional heat corresponds to about 0.04 higher drift, and simultaneously weekdays correspond to about 0.3 more drift.
+
+Both variables in conjunction explain about 50% of the drift (as given by the R\^2) value. Half of the variation still remains unexplained by our two predictors.
+
+# Limitations and Future Work:
+
+I believe this analysis is a good starting point to understand asymmetries in bicycle demand, but there are a number of limitations in it's value in application.
+
+Firstly, this analysis only considers the trips taken in 2016. Riding patterns are likely to have changed substantially in the time since. The reason I chose 2016 for analysis is because Indego was still relatively early in conception, and there were likely fewer rebalancing efforts already in place to confound the analysis.
+
+Next, we only considered two predictive variables: average temperature and weekend vs. weekday. While we were able to capture a considerable amount of the variation seen among days, about half of the remaining variation is still unaccounted for. A future analysis might consider more variables. Moreover, we only considered a linear relationship between the predictors and the bicycle drift, despite a concave relationship between temperature and bicycle drift in the exploratory analysis.
+
+Moreover, the data itself had a few limitations. Namely, the weather was only measured once per day at one location, so it lacked the granular within-day variation that might have aided predictive power. Indego did not publish maintenance and test trips, but this actually worked to our advantage, as we were able to get a truer estimate of rider demand. Finally, the data cannot tell us about all of the potential trips that never happened due to empty stations, or the would-be destinations that were full. In that way, the levels of demand for certain origins or destinations were likely more extreme than the data could describe.
+
+Future work might also consider predictors of specific station imbalances when planning routes, in contrast to this project, which predicts only imbalance among all stations, rather than specific ones.
+
+While this analysis was strictly associative, rather than causal, it can be inferred logically that higher drift in bicycles did not cause the average temperature to rise, nor did it cause a weekday or a weekend to occur. We know that the weather and the day of the week was either a direct or indirect cause of increased bicycle drift.\
+\
+In the future, an ambitious operations researcher might try to consider the optimal way to balance deficits and surplus, perhaps using advanced techniques to find pairs of stations that can be balanced with minimal distance between them (distance might be simplified to absolute change in longitude + absolute change in latitude, rather than Euclidian distance since you can't usually travel diagonally through a city). They might also consider the magnitude of surplus and deficits, and the routes in which these imbalances could be optimally corrected in sequence.
+
+An elegant intervention might be an incentive-based system that might allow a rider to take a free ride if they're picking a bike up from an overflowing station, or potentially comp their ride if they drop it off to a station with a deficit. This could potentially reduce labor costs and allow the system to self-regulate. Perhaps if certain people wanted to move bicycles to the stations where they're needed even more intentionally and regularly, they might be offered stronger incentives, such as a free month of Indego membership. Designing such an incentive-based system could be an interesting and helpful undertaking.
+
+## References:
+
+Indego. (2016). \*Indego trip data, 2016 Q1–Q4\* \[Data set\]. Bicycle Transit Systems / City of Philadelphia. https://www.rideindego.com/about/data/ (accessed November 5, 2026). Files: Indego_Trips_2016Q1.csv through Indego_Trips_2016Q4.csv.
+
+Indego. (2026). \*Indego station table\* \[Data set\]. https://www.rideindego.com/about/data/ (accessed November 5, 2026). File: indego-stations-2026-07-15.csv.
+
+National Oceanic and Atmospheric Administration, National Centers for Environmental Information. (2016). \*Daily summaries, Philadelphia International Airport (USW00013739)\* \[Data set\]. https://www.ncei.noaa.gov/access/services/data/v1 (accessed November 5, 2026).
+
+# Appendix A: Technical
+
+## A.1: Data Audit
+
+In order to understand the limits of the analysis, it's important to understand what information is available in each raw dataset:
+
+-   Each row in the 'trips' dataset describes to a single bike trip, and includes the starting coordinates and station ID, the ending coordinates and station ID, and the duration (in seconds). It also includes what type of pass the rider had (if any) and the id of the bike used.
+
+-   Each row in the 'stations' dataset describes a single bike station, and includes the name, the date it went live, and whether it is currently active.
+
+-   Each row in the 'weather' dataset describes a single date in 2016 and the summary of the weather, including the range of temperature in degrees Fahrenheit and the levels of rain and wind, as recorded at Philadelphia International Airport
+
+------------------------------------------------------------------------
+
+```{r}
+dim(trips_raw)[1]
+
+#add all the rows in each quarter to check if equivalent to combined dataset
+dim(tripsq1)[1]
+dim(tripsq2)[1]
+dim(tripsq3)[1]
+dim(tripsq4)[1]
+dim(tripsq1)[1] + dim(tripsq2)[1] + dim(tripsq3)[1] + dim(tripsq4)[1]
+```
+
+Each quarter comprises reasonable fraction of the total trips, which sum to the same number of rows as in the original dataset. The warmer quarters tend to have more trip, making this pattern seem plausible.
+
+------------------------------------------------------------------------
+
+The column names are the same for each quarterly file, but the there is a discrepancy in which tripsq3 had a end_lat and end_lon column as type \<chr\> instead of numeric. This causes an issue with the bind_rows() command and this column type had to first be changed to numeric in the data section above. This data type discrepancy can be seen by calling the janitor package to compare each column's type side by side.
+
+```{r}
+janitor::compare_df_cols(tripsq1, tripsq2, tripsq3, tripsq4)
+```
+
+------------------------------------------------------------------------
+
+\
+The data is missing geographic data at 69 trips' starting stations and 3023 trips' destinations, which come from station ID 3000: called Virtual Station.
+
+```{r}
+colSums(is.na(trips_raw))
+
+# Find the number of rows NA values in place of geographic data, grouped by station ID
+
+trips_raw |>
+  filter(is.na(start_lat)) |>
+  count(start_station_id, sort = TRUE)
+
+trips_raw |>
+  filter(is.na(end_lat)) |>
+  count(end_station_id, sort = TRUE)
+
+# Find the name of station with ID 3000
+stations |> select(Station_ID, Station_Name) |> 
+  filter(Station_ID == 3000)
+```
+
+Upon researching, this is just a placeholder for when bikes are added or removed without a specific starting or ending point, such as for maintenance.
+
+Since we are using our data to forecast rider demand, these staff interventions are not relevant and are dropped in the data section above.
+
+There are also 10 additional entries with NA in place of the station name, and this minor anomaly is also dropped along with the Virtual Station entries.
+
+------------------------------------------------------------------------
+
+\
+There are no station IDs in the 'stations' dataset with more than one instance, which can be seen with the following command:
+
+```{r}
+# Print station IDs with more than one instance
+stations |> 
+  count(Station_ID) |> 
+  filter(n>1)
+```
+
+However, there are 33 station names which are represented twice in the stations dataset, which can be seen here:
+
+```{r}
+# Print station Names with more than one instance
+stations |> 
+  count(Station_Name) |> 
+  filter(n>1)
+```
+
+Since the stations are named after the street intersection, repeats occur when two otherwise unique stations are positioned on the same street corner.
+
+This implies that joins should be done to station ID, which is unique per station, as not to double-count stations that happen to have the same name.
+
+------------------------------------------------------------------------
+
+```{r, message=FALSE}
+ggplot(trips_raw, aes(x = duration)) + geom_histogram() + xlim(0,14400)
+```
+
+The distribution of trips is heavily right skewed. When the limit is set to 14400 seconds (4 hours), 4599 rows are still dropped for being longer than that duration. Such extreme durations likely represent anomalies, such as a bike being incorrectly docked, lost, or forgotten. For the purposes of this project, the duration of ridership doesn't have a large impact on the integrity of the findings. But, I nevertheless decided to drop these 4+ hour bike rides because they are less likely to represent real rider demand.
+
+------------------------------------------------------------------------
+
+\
+In the trips data, only the geographic data for trips beginning or ending at virtual station was missing, and those were dropped already as previously described
+
+We can check for missing values in the other two datasets to ensure a careful and rigorous analysis.
+
+```{r}
+colSums(is.na(stations))
+colSums(is.na(weather))
+```
+
+There are no additional missing values in the stations or weather datasets.
+
+It's worth mentioning that the weather data is separated by day, whereas the trips are much more granular, precise to the nearest minute. A careful analyst should make note of this imprecision of weather data, and understand that they can't describe changing weather trends within a single day.
+
+------------------------------------------------------------------------
+
+\
+The weather data has exactly one row for each date in 2016, without duplicates
+
+```{r}
+
+weather |> 
+  count(DATE) |> 
+  arrange(desc(n))
+```
+
+There are 366 rows, corresponding to the 366 days in the (leap) year of 2016
+
+```{r}
+dim(weather)[1]
+```
+
+## A.2: Join diagnostics
+
+After filtering the trips dataset, we wanted to have the stations' names available for analysis, so we joined the stations dataset twice: one for the origin and one for the destination.
+
+Since we performed two joins in a single pipeline, it is prudent to ensure the joins were done correctly: without duplications or unmatched records.
+
+For clarification, the trips dataset before joining was called 'trips_filtered' and after joining, was called 'trips_full'
+
+```{r}
+# Same number of trips pre/post join? (True/False)
+nrow(trips_full) == nrow(trips_filtered)
+
+# Output = Number of duplicate trips in trips_full
+trips_full |> 
+  count(trip_id) |> 
+  filter(n>1) |> 
+  nrow()
+
+# Any origin stations without a match in stations?
+anti_join(trips_full, stations, by = c('start_station_id'= 'Station_ID')) |> nrow()
+
+# Any destination stations without a match in stations?
+anti_join(trips_full, stations, by = c('end_station_id'= 'Station_ID')) |> nrow()
+```
+
+All of the tests succeed: there are the same number of trips in the post-joined dataset, and none of them are duplicates. There are no origin or destination stations in 'trips_full' without a match in 'stations'.
+
+------------------------------------------------------------------------
+
+In finding the net change in bicycles for each combination of station/day, I had to perform an additional two joins.
+
+I first built an empty frame for every combination of station and day. I performed two sequential left joins to join the daily summaries of trips originating from and arriving to each station.
+
+We can compare the empty dataset 'station_days' to the filled-in 'daily_change_raw' to see if this join was performed correctly.
+
+```{r}
+
+# Length of dataset same pre/post join? (True/False)
+nrow(station_days) == nrow(daily_change_raw)
+
+# Any NA values?
+colSums(is.na(daily_change_raw))
+```
+
+In our daily_change_raw dataset, there are NA values in both arrivals and departures (and by extension, net_change). In the report section, I replaced NA values with 0, as I knew that a missing value meant there were no bicycles checked in or out at that station on that day. With this correction, we can retest.
+
+```{r}
+colSums(is.na(daily_change))
+```
+
+The dataframe used in the analysis (daily_change) contained no NA values.
+
+## A.3: Verification
+
+Previously, we found that 18th and JFK (station id = 3021) had an average net gain of about 10.3 bicycles per day. This is about twice as extreme as the second most highest mean absolute change, and so this number is worth verifying.
+
+Where the previous value was found through a series of joined group summaries, we can compute the value by filtering and counting the trips originating from this station and ending at this station
+
+```{r}
+arrivals <- trips_full |> 
+  filter(end_station_id == 3021) |> 
+  nrow()
+
+departures <- trips_full |> 
+  filter(start_station_id == 3021) |> 
+  nrow()
+
+net_change = arrivals - departures
+net_change
+
+net_change / 364 # note: there were only 364 days represented in the trips data for 2016
+```
+
+The value is within rounding error, and we can thus conclude that the original value we computed was very likely correct.
+
+------------------------------------------------------------------------
+
+When we assigned weekday values to each row in daily_drift, we used the wday() command from lubridate to check if day was between 2-6 in value. According to how the package defines the wday() command, this should have assigned weekday to be TRUE for Monday through Friday and FALSE for Saturday and Sunday. We can check a handful of these values to ensure that the weekday variable was assigned correctly.
+
+According to my computer's calendar:
+
+-   1/1/2016 was a Friday (weekday = TRUE)
+
+-   6/4/2016 was a Saturday (weekday = FALSE)
+
+-   8/1/2016 was a Monday (weekday = TRUE)
+
+-   11/13/2016 was a Sunday (weekday = FALSE)
+
+```{r}
+
+daily_drift |> 
+  select(trip_date, weekday) |> 
+  filter(trip_date %in% as.Date(c('2016-01-01', '2016-06-04', '2016-08-01', '2016-11-13')))
+```
+
+Weekdays were indeed assigned correctly according to the check.
+
+------------------------------------------------------------------------
+
+\
+The daily_drift_raw data was joined to the weather data to form daily_drift. Here are the checks:
+
+```{r}
+# Length of dataset same pre/post join? (True/False)
+nrow(daily_drift) == nrow(daily_drift_raw)
+
+# Any NA values?
+colSums(is.na(daily_drift))
+
+#a few rows of the table
+head(daily_drift)
+
+#does the weather data on Jan 2 match what is in the table?
+weather |> filter(DATE == '2016-01-02') |> 
+  select(TMIN, TMAX, PRCP)
+
+daily_drift |> filter(trip_date == '2016-01-02') |> 
+  select(TMIN, TMAX, PRCP)
+```
+
+There are no extra rows or NA values when the weather data is joined to the daily bicycle drift data. And the printed rows seem to contain the information, including the weather data we expected.
+
+# Appendix B: Process and Reflection
+
+## Process and Analytical Decisions:
+
+Throughout this analysis I made a few consequential decisions that shaped the overall outputs.
+
+Firstly, I decided to omit trips that were over 4 hours long. I made this decision in order to exclude trips that didn't reflect real rider demand, and may have been an artifact of maintenance crews working on the bikes for extended periods of time. However, it would have also been plausible that people genuinely took very long biking trips for leisure.
+
+The second consequential decision I made was to consider overall bicycle drift rather than bicycle drift normalized by total trips, when considering which days were the most asymmetric. In other words, I decided not to control for the fact that some days saw more mean absolute change than others simply because bicycles were higher in demand. I think that the overall bicycle drift is a more consequential metric for rebalancing efforts than the controlled version of the variable. However, it would also have made an interesting analysis to consider the alternative.
+
+```{r}
+
+daily_drift_controlled <- daily_change |> 
+  group_by(trip_date) |> 
+  summarize(
+    drift = (mean(abs(net_change))),
+    total_trips = sum(departures),
+    drift_rate = drift/total_trips
+  )
+
+ggplot(daily_drift_raw, aes(trip_date, drift)) + geom_line() + theme_minimal() + labs(title = 'Original Plot', x = 'Date', y = 'Mean absolute change in bicycles')
+```
+
+```{r}
+ggplot(daily_drift_controlled, aes(trip_date, drift_rate)) + geom_line() + theme_minimal() + labs(title = 'Controlled Plot', x = 'Date', y = 'Bicycle Drift rate')
+```
+
+When we compare the original to the controlled plot side-by-side, it becomes apparent that their shapes are vastly different. In particular, the controlled plot shows a less seasonal pattern with drift rate remaining relatively constant throughout the year. There is a large peak corresponding to the large drop in the original graph, but the following code shows that this is just an artifact of two days in January with a very low trip count
+
+```{r}
+# Show days with 5 lowest trip counts in 2016
+trips_full |> 
+  count(trip_date) |> 
+  arrange(n) |> 
+  slice(1:5)
+```
+
+As a side note, Indego bike stations were shut down in response to a winter storm on these two days, so this lack of data reflects a true lack of bicycle rides on these days.
+
+Since I was curious about it previously, we can also check if drift increases with precipitation when controlling for overall daily demand.
+
+```{r}
+
+daily_drift_controlled <- daily_drift_controlled |> 
+  left_join(weather |> select(DATE, PRCP, TMAX, TMIN), by = c('trip_date' = 'DATE'))
+
+ggplot(daily_drift_controlled, aes(x = PRCP, y = drift_rate)) + geom_point() + geom_smooth() + theme_minimal() + labs(x = 'Precipitation', y = 'Drift Rate', title = 'Precipitation vs. Bicycle Drift (Controlled for Demand)')
+
+```
+
+The trend is still not clearly positive, but it is seemingly more so than when drift rate is not controlled for overall demand.
+
+## Erroneous Approach and Correction:
+
+As part of my analysis, I wanted to account for all the arrivals and departures for all possible station-date combinations. I originally opted to count each, and use a full join as follows:
+
+```{r}
+# Original, faulty approach
+
+departures <- trips_full |> 
+  count(station_id = start_station_id, date = date(start_time))
+
+arrivals <- trips_full |> 
+  count(station_id = end_station_id, date = date(end_time))
+
+daily_change_old <- full_join(departures, arrivals, by = c('station_id', 'date')) |>
+  rename(departures = n.x, arrivals = n.y) |> 
+  mutate(net_change = arrivals - departures)
+```
+
+As I was checking the data, I realized that this method would omit rows for stations that didn't see an arrival or a departure on a given day. I found out that as compared to the full combination of all stations and days present in the dataset, this method ommitted 5353 station-day combinations, rendering the later findings misleading.
+
+```{r}
+# Total expected rows (Ideal)
+Expected <- 366 * nrow(distinct(trips_full, end_station_id))
+
+# Total rows in faulty dataset
+Found <- daily_change_old |> nrow()
+
+# Number of missing rows in faulty dataset
+Expected - Found
+```
+
+I had to abandon this approach and decided to first build an empty frame containing all combinations of station ID and date in the trips_full dataset. Only then did I fill it in with the arrival and departure counts.
+
+I knew that every empty row meant that the particular station-day combination was not found in the original data, meaning that there were 0 arrivals/departures, so I filled in 0 for every missing value in the combined dataset. In the final dataset, every combination of station and day was accurately accounted for and checked in Appendix A.2.
+
+## Reflection of Findings:
+
+While I was lacking confidence in my predictions in the first place, one finding that especially surprised me that bicycle drift did not meaningfully increase on rainy days, as I thought that they would encourage one-way rides more than round trips. Even when controlling for overall demand, the trend was inconclusive.\
+\
+The hardest data problem was trying to account for departures and arrivals for each combination of station and day. It was difficult because I had to revise my initial method when I realized that some combinations of stations and days had no arrivals or departures, so the rows were completely omitted from the data. To solve this problem, I had to first build an empty dataframe with all the possible values of station and data that were present at any point in the trip-level data, and then fill it in afterward with departure and arrival counts. I know the solution worked because there were exactly the number of rows in the final dataframe was exactly equal to the number of days and the number of stations multiplied together.
+
+Someone could ask a nearly identical question but end up with different findings based on how they define station asymmetry. I used mean absolute change of a station on a daily basis, but another researcher might use squared distance from the mean, putting extra weight on very high demand days in the process. This might be more reasonable if the consequences are non-linear, in which it would be disproportionately disruptive to have higher demand than anticipated. Another researcher might yet define asymmetry at a more granular level, rather than compressing the information into days, looking at hour-level asymmetries among stations.
+
+```{r}
+sessionInfo()
+```
